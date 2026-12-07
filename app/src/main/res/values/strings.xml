@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LimbusPatcher</string>
+
+    <!-- 环境自检 -->
+    <string name="status_title">环境自检</string>
+    <string name="status_shizuku_label">Shizuku 服务</string>
+    <string name="status_overlay_label">悬浮窗权限</string>
+    <string name="status_game_label">游戏客户端</string>
+
+    <string name="status_shizuku_not_installed">未安装</string>
+    <string name="status_shizuku_stopped">未启动</string>
+    <string name="status_shizuku_denied">未授权</string>
+    <string name="status_shizuku_connecting">连接中…</string>
+    <string name="status_shizuku_ready">已就绪</string>
+    <string name="status_hint_install_shizuku">点击前往安装 Shizuku</string>
+
+    <string name="action_open_shizuku">点击打开 Shizuku</string>
+    <string name="action_request_permission">点击请求授权</string>
+
+    <string name="status_overlay_on">已开启</string>
+    <string name="status_overlay_off">未开启</string>
+    <string name="status_overlay_hint_on">悬浮球可正常显示</string>
+    <string name="status_overlay_hint_off">点击前往系统授权</string>
+
+    <string name="status_game_installed">已安装</string>
+    <string name="status_checking">检测中…</string>
+    <string name="status_game_not_installed">未安装</string>
+    <string name="game_installed_format">已安装 · v%1$s</string>
+
+    <!-- 汉化包管理 -->
+    <string name="patch_title">汉化包管理</string>
+    <string name="patch_language_label">目标语言包</string>
+    <string name="chip_jp">JP（游戏设为日语）</string>
+    <string name="chip_kr">KR（游戏设为韩语）</string>
+    <string name="patch_mirror_label">GitHub 加速镜像</string>
+    <string name="chip_mirror_direct">直连 GitHub</string>
+    <string name="chip_mirror_gh">gh-proxy</string>
+    <string name="chip_mirror_custom">自定义镜像</string>
+    <string name="hint_mirror">镜像前缀（如 https://gh-proxy.com/）</string>
+    <string name="hint_repo">GitHub 仓库（owner/repo）</string>
+
+    <string name="label_local_version">本地已就绪版本</string>
+    <string name="label_remote_version">远端最新版本</string>
+    <string name="local_version_value">%1$s · %2$d 个文件</string>
+    <string name="local_version_empty">暂未就绪，请先下载或导入补丁</string>
+    <string name="remote_version_value">%1$s（%2$s）</string>
+    <string name="remote_version_empty">尚未检查</string>
+
+    <string name="btn_download">检查并下载最新补丁</string>
+    <string name="btn_import">导入本地 ZIP 补丁包</string>
+
+    <string name="card_automation_title">自动化与快捷启动</string>
+    <string name="switch_auto_watch_title">全自动监听注入（免手动卡点）</string>
+    <string name="switch_auto_watch_summary">自动检测 20MB 校验完成并静默覆盖，仍保留悬浮球手动触发</string>
+    <string name="switch_auto_hide_title">注入成功后自动隐藏悬浮球</string>
+    <string name="switch_auto_hide_summary">覆盖成功 2.5 秒后自动关闭悬浮窗，避免遮挡战斗画面</string>
+    <string name="shortcut_add_title">添加桌面「一键汉化启动」快捷方式</string>
+    <string name="shortcut_short_label">边狱巴士(汉化)</string>
+    <string name="shortcut_long_label">边狱巴士 · 一键自动汉化启动</string>
+    <string name="toast_shortcut_added">已请求添加桌面快捷方式，请在桌面确认</string>
+    <string name="toast_shortcut_unsupported">当前桌面不支持固定快捷方式</string>
+    <string name="toast_auto_injected">汉化已自动注入（共 %1$d 个文件）</string>
+    <string name="toast_auto_failed">自动注入失败：%1$s</string>
+    <string name="toast_auto_unavailable">Shizuku 服务未就绪，已切换为手动模式</string>
+    <string name="launch_need_patch">本地补丁未就绪，请先下载汉化包</string>
+    <string name="launch_need_overlay">请先授予悬浮窗权限</string>
+    <string name="launch_need_shizuku">Shizuku 未就绪，请先完成授权</string>
+    <string name="launch_game_missing">未找到游戏启动入口</string>
+    <string name="overlay_notification_watch">正在监听游戏资源校验…</string>
+    <string name="overlay_notification_done">汉化已自动注入</string>
+    <string name="progress_preparing">正在准备…</string>
+    <string name="progress_importing">正在导入补丁包…</string>
+    <string name="progress_format">%1$d%% · %2$s / %3$s</string>
+    <string name="progress_downloaded_format">已下载 %1$s</string>
+
+    <!-- 操作指引 -->
+    <string name="guide_title">卡点操作指引</string>
+    <string name="guide_step_1">1. 确认游戏内语言已切换为与补丁一致的日语或韩语。</string>
+    <string name="guide_step_2">2. 点击下方按钮开启悬浮球并启动游戏。</string>
+    <string name="guide_step_3">3. 关键时机：在游戏登录界面等待约 20MB 资源校验刚完成、尚未跳转加载画面前，点击悬浮球。</string>
+
+    <string name="btn_start_all">开启悬浮球并启动游戏</string>
+    <string name="btn_overlay_only">仅开启悬浮球</string>
+    <string name="footer_version">LimbusPatcher v%1$s · 补丁版权归汉化组所有</string>
+
+    <!-- 前台通知 -->
+    <string name="notification_channel_name">悬浮球服务</string>
+    <string name="notification_channel_description">保持汉化补丁悬浮球在游戏上层显示</string>
+    <string name="overlay_notification_title">汉化悬浮球运行中</string>
+    <string name="overlay_notification_text">在游戏登录界面资源校验完成后点击悬浮球即可覆盖汉化</string>
+    <string name="overlay_notification_stop">停止</string>
+
+    <!-- 悬浮球 -->
+    <string name="ball_text">汉</string>
+    <string name="ball_text_success">✓</string>
+    <string name="ball_text_error">!</string>
+    <string name="ball_content_description">汉化补丁悬浮球</string>
+
+    <!-- 提示 -->
+    <string name="dialog_title">提示</string>
+    <string name="dialog_ok">知道了</string>
+
+    <string name="toast_need_overlay">请先授予悬浮窗权限</string>
+    <string name="toast_overlay_running">悬浮球已在运行</string>
+    <string name="toast_overlay_started">悬浮球已开启，点击可执行汉化覆盖</string>
+    <string name="toast_overlay_start_failed">悬浮窗启动失败：%1$s</string>
+    <string name="toast_overlay_stopped">悬浮球已停止</string>
+    <string name="toast_overlay_settings_failed">无法打开悬浮窗权限设置页，请在系统设置中手动授权</string>
+
+    <string name="toast_patch_not_ready">本地补丁未就绪，请先下载或导入汉化包</string>
+    <string name="toast_shizuku_not_ready">Shizuku 服务未就绪，请先完成授权</string>
+    <string name="toast_game_dir_missing">未检测到游戏数据目录，请先启动游戏进入登录界面后再试</string>
+    <string name="toast_game_missing_launch">未找到游戏启动入口，请确认已安装边狱巴士公司</string>
+    <string name="toast_shizuku_launch_failed">无法打开 Shizuku，请手动切换至 Shizuku 并启动服务</string>
+    <string name="toast_browser_failed">无法打开浏览器，请手动搜索安装 Shizuku</string>
+
+    <string name="toast_overwrite_success">汉化覆盖成功！共替换 %1$d 个文件</string>
+    <string name="toast_overwrite_failed">覆盖失败：%1$s</string>
+    <string name="toast_overwrite_unknown">服务返回了未知结果</string>
+    <string name="toast_binder_died">与 Shizuku 服务的连接已断开：%1$s</string>
+
+    <string name="toast_download_success">补丁已就绪：%1$s（共 %2$d 个文件）</string>
+    <string name="toast_import_success">本地补丁导入成功：%1$s（共 %2$d 个文件）</string>
+    <string name="toast_error_format">操作失败：%1$s</string>
+    <string name="toast_repo_invalid">仓库格式应为 owner/repo，例如 LocalizeLimbusCompany/LocalizeLimbusCompanyForAndroid</string>
+</resources>
