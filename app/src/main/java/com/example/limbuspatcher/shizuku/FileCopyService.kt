@@ -6,30 +6,23 @@ import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.util.ArrayDeque
-import java.util.concurrent.atomic.AtomicBoolean
+import android.os.SystemClock
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
+import android.system.Os
 import kotlin.system.exitProcess
 
-/**
- * 运行在 Shizuku 分配的 shell (UID 2000) 进程中的文件服务。
- *
- * 除增量覆盖外，还提供「资源校验静默窗口」监听：
- * 1. 记录目标目录的基线快照（最大 mtime + 文件数）；
- * 2. 等待 mtime/文件数发生变化，判定游戏进入资源校验/下载阶段；
- * 3. 连续 3 次（约 450ms）不再变化时，判定校验刚结束；
- * 4. 立刻执行增量覆盖并回调结果。
- */
+/** 文件覆盖和资源写入监听，运行在 Shizuku 用户服务进程。 */
 class FileCopyService : IFileCopyService.Stub() {
-
-    private fun log(message: String) {
-        Log.i(TAG, message)
-    }
-
-
-    private val watchRunning = AtomicBoolean(false)
-
-    @Volatile
+    private val copyLock = Any()
+    private val watchLock = Any()
     private var watchThread: Thread? = null
+    private data class CompletedCopy(val paths: Pair<String, String>, val result: String, val time: Long)
+    private var completedAutoCopy: CompletedCopy? = null
 
+    private fun log(message: String) = Log.i(TAG, message)
     override fun checkDirectoryExists(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
         return try {
@@ -41,6 +34,18 @@ class FileCopyService : IFileCopyService.Stub() {
     }
 
     override fun overwriteDirectory(sourceDir: String?, targetDir: String?): String {
+        stopAutoPatchWatch()
+        return synchronized(copyLock) {
+            val previous = completedAutoCopy
+            completedAutoCopy = null
+            if (previous != null && previous.paths == (sourceDir to targetDir) &&
+                SystemClock.elapsedRealtime() - previous.time < AUTO_COPY_HANDOFF_MS
+            ) previous.result
+            else overwrite(sourceDir, targetDir)
+        }
+    }
+
+    private fun overwrite(sourceDir: String?, targetDir: String?): String {
         if (sourceDir.isNullOrBlank()) return "ERR:补丁源目录为空"
         if (targetDir.isNullOrBlank()) return "ERR:游戏目标目录为空"
         return try {
@@ -55,7 +60,7 @@ class FileCopyService : IFileCopyService.Stub() {
             if (!target.isDirectory) {
                 return "ERR:游戏目标路径不是目录: " + targetDir
             }
-            val copied = copyRecursively(source, target)
+            val copied = copyRecursively(source, target, DEFAULT_BUFFER_SIZE)
             "OK:" + copied
         } catch (e: IOException) {
             "ERR:" + (e.message ?: e.javaClass.simpleName)
@@ -76,31 +81,34 @@ class FileCopyService : IFileCopyService.Stub() {
             callback?.let { safeFail(it, "监听参数无效") }
             return
         }
-        if (!watchRunning.compareAndSet(false, true)) {
-            safeState(callback, "已存在监听任务，忽略本次请求")
-            return
-        }
-        val thread = Thread {
-            try {
-                doWatch(sourceDir, targetDir, timeoutMs, callback)
-            } catch (t: Throwable) {
-                safeFail(callback, t.message ?: t.javaClass.simpleName)
-            } finally {
-                watchRunning.set(false)
+        synchronized(watchLock) {
+            if (watchThread?.isAlive == true) {
+                safeFail(callback, "已有监听任务，请稍后重试")
+                return
+            }
+            watchThread = Thread({
+                try {
+                    doWatch(sourceDir, targetDir, timeoutMs, callback)
+                } catch (_: InterruptedException) {
+                    // 手动覆盖或悬浮窗关闭。
+                } catch (e: Exception) {
+                    if (!Thread.currentThread().isInterrupted) {
+                        safeFail(callback, e.message ?: e.javaClass.simpleName)
+                    }
+                }
+            }, "limbus-auto-patch-watch").apply {
+                isDaemon = true
+                start()
             }
         }
-        thread.name = "limbus-auto-patch-watch"
-        thread.isDaemon = true
-        watchThread = thread
-        thread.start()
     }
 
     override fun stopAutoPatchWatch() {
-        watchRunning.set(false)
-        watchThread?.interrupt()
-        watchThread = null
+        val thread = synchronized(watchLock) {
+            watchThread?.also { it.interrupt() }
+        }
+        thread?.join(500L)
     }
-
     override fun destroy() {
         stopAutoPatchWatch()
         exitProcess(0)
@@ -117,94 +125,69 @@ class FileCopyService : IFileCopyService.Stub() {
         val source = File(sourceDir)
         val target = File(targetDir)
         val budget = if (timeoutMs > 0L) timeoutMs else DEFAULT_TIMEOUT_MS
-        val deadline = System.currentTimeMillis() + budget
-
-        log("watch start: source=" + sourceDir + " target=" + targetDir + " budget=" + budget)
+        val start = SystemClock.elapsedRealtime()
+        val deadline = start + budget
+        log("watch start: budget=$budget")
         safeState(callback, "等待游戏启动并开始资源校验…")
-
-        // 目标目录可能尚未创建（首次安装/清理数据），等待出现
-        while (watchRunning.get() && !target.isDirectory) {
-            if (System.currentTimeMillis() > deadline) {
-                safeFail(callback, "未检测到游戏数据目录：" + targetDir)
-                return
-            }
-            sleepQuietly(100L)
+        while (!target.isDirectory && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(POLL_INTERVAL_MS)
         }
-        if (!watchRunning.get()) return
-
-        // 只监听真正会被资源校验改写的子树（优先补丁对应的语言目录），避免每 150ms 全盘遍历上万文件
-        val watchRoot = resolveWatchRoot(target, source)
-        log("watch root: " + watchRoot.absolutePath)
-        val baseline = scan(watchRoot)
-        var lastMax = baseline.first
-        var lastCount = baseline.second
-
-        // 阶段一：等待游戏进入资源校验/写入阶段
-        safeState(callback, "已开始监听资源校验…")
-        var writing = false
-        while (watchRunning.get()) {
-            if (System.currentTimeMillis() > deadline) {
-                safeFail(callback, "监听超时：未检测到游戏资源校验")
-                return
-            }
-            val current = scan(watchRoot)
-            if (current.first > lastMax || current.second != lastCount) {
-                writing = true
-                log("write phase detected: mtime=" + current.first + " files=" + current.second)
-                lastMax = current.first
-                lastCount = current.second
-                break
-            }
-            sleepQuietly(POLL_INTERVAL_MS)
+        if (!target.isDirectory) {
+            safeFail(callback, "未检测到游戏数据目录，请进入游戏后点击悬浮球")
+            return
         }
-        if (!writing || !watchRunning.get()) return
 
-        safeState(callback, "检测到游戏资源校验，等待完成…")
-
-        // 阶段二：捕捉写入停止后的静默窗口
+        var root = resolveWatchRoot(target, source)
+        var previous = scan(root)
+        var lastWrite: Long? = null
         var stable = 0
-        while (watchRunning.get()) {
-            if (System.currentTimeMillis() > deadline) {
-                safeFail(callback, "等待资源校验完成超时")
+        safeState(callback, "已开始监听资源校验…")
+        while (!Thread.currentThread().isInterrupted) {
+            Thread.sleep(if (lastWrite == null) POLL_INTERVAL_MS else WRITE_POLL_INTERVAL_MS)
+            val currentRoot = resolveWatchRoot(target, source)
+            val current = scan(currentRoot)
+            val now = SystemClock.elapsedRealtime()
+            if (currentRoot != root || current != previous) {
+                if (lastWrite == null) {
+                    log("write phase detected: files=" + current.size)
+                    safeState(callback, "检测到游戏资源校验，等待完成…")
+                }
+                root = currentRoot
+                previous = current
+                lastWrite = now
+                stable = 0
+            } else if (lastWrite != null) {
+                stable++
+            }
+            if (now >= deadline) {
+                safeFail(callback, if (lastWrite == null)
+                    "未检测到资源写入。请等游戏资源检查结束后点击悬浮球手动注入"
+                else "资源写入尚未稳定，请等游戏下载结束后点击悬浮球")
                 return
             }
-            val current = scan(watchRoot)
-            if (current.first == lastMax && current.second == lastCount) {
-                stable++
-                if (stable >= STABLE_THRESHOLD) break
-            } else {
-                stable = 0
-                lastMax = current.first
-                lastCount = current.second
-            }
-            sleepQuietly(POLL_INTERVAL_MS)
-        }
-        if (!watchRunning.get()) return
+            if (lastWrite == null || stable < STABLE_THRESHOLD || now - lastWrite < QUIET_WINDOW_MS) continue
 
-        log("sync settled, injecting patch")
-        // 阶段三：静默注入
-        safeState(callback, "资源校验完成，正在静默注入汉化…")
-        val result: String? = overwriteDirectory(source.absolutePath, target.absolutePath)
-        when {
-            result == null -> safeFail(callback, "注入失败：服务返回空结果")
-            result.startsWith("OK:") -> {
-                log("auto patch success: " + result)
-                val count = result.removePrefix("OK:").trim().toIntOrNull() ?: 0
-                try {
-                    callback.onAutoPatchSuccess(count)
-                } catch (t: Throwable) {
-                    // 客户端已断开，忽略
+            val result = synchronized(copyLock) {
+                if (Thread.currentThread().isInterrupted) return
+                // The latest full scan is the final confirmation before committing the copy.
+                log("sync settled, injecting patch")
+                safeState(callback, "资源校验完成，正在注入汉化…")
+                overwrite(sourceDir, targetDir).also {
+                    if (it.startsWith("OK:")) {
+                        completedAutoCopy = CompletedCopy(sourceDir to targetDir, it, SystemClock.elapsedRealtime())
+                    }
                 }
             }
-
-            else -> {
-                log("auto patch failed: " + result)
-                safeFail(callback, result.removePrefix("ERR:").ifBlank { result })
+            if (Thread.currentThread().isInterrupted) return
+            if (result.startsWith("OK:")) {
+                log("auto patch success: $result")
+                callback.onAutoPatchSuccess(result.removePrefix("OK:").toInt())
+            } else {
+                safeFail(callback, result.removePrefix("ERR:"))
             }
+            return
         }
-        watchRunning.set(false)
     }
-
     /**
      * 选择监听根目录：
      * 1. 若补丁包含 Localize/<lang>/，优先监听游戏同语言目录（通常约 2~3k 文件，扫描 ~40ms）；
@@ -226,28 +209,25 @@ class FileCopyService : IFileCopyService.Stub() {
         return targetDir
     }
 
-    /** 递归统计：最大文件 mtime 与文件总数 */
-    private fun scan(root: File): Pair<Long, Int> {
-        var maxMtime = 0L
-        var count = 0
-        val stack = ArrayDeque<File>()
-        stack.addLast(root)
-        while (stack.isNotEmpty()) {
-            val dir = stack.removeLast()
-            val children = dir.listFiles() ?: continue
-            for (child in children) {
-                if (child.isDirectory) {
-                    stack.addLast(child)
-                } else {
-                    count++
-                    val mtime = child.lastModified()
-                    if (mtime > maxMtime) maxMtime = mtime
+    private data class FileStamp(val modified: Long, val size: Long)
+
+    private fun scan(root: File): Map<File, FileStamp> = buildMap {
+        val pending = ArrayDeque<File>()
+        pending.add(root)
+        while (pending.isNotEmpty()) {
+            for (child in pending.removeLast().listFiles().orEmpty()) {
+                val attributes = try {
+                    Files.readAttributes(child.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: NoSuchFileException) {
+                    continue
+                }
+                if (attributes.isDirectory) pending.add(child)
+                else if (attributes.isRegularFile) {
+                    put(child, FileStamp(attributes.lastModifiedTime().toMillis(), attributes.size()))
                 }
             }
         }
-        return maxMtime to count
     }
-
     private fun safeState(callback: IAutoPatchCallback, message: String) {
         try {
             callback.onWatchStateChanged(message)
@@ -257,19 +237,10 @@ class FileCopyService : IFileCopyService.Stub() {
     }
 
     private fun safeFail(callback: IAutoPatchCallback, message: String) {
-        watchRunning.set(false)
         try {
             callback.onAutoPatchFailed(message)
         } catch (t: Throwable) {
             // 客户端已断开
-        }
-    }
-
-    private fun sleepQuietly(ms: Long) {
-        try {
-            Thread.sleep(ms)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
         }
     }
 
@@ -278,7 +249,7 @@ class FileCopyService : IFileCopyService.Stub() {
     /**
      * 递归增量覆盖：只覆盖补丁包内存在的文件与子目录，绝不删除目标目录中游戏原有的资源。
      */
-    private fun copyRecursively(source: File, target: File): Int {
+    private fun copyRecursively(source: File, target: File, bufferSize: Int): Int {
         var count = 0
         val children = source.listFiles() ?: throw IOException("无法读取目录: " + source.absolutePath)
         for (child in children) {
@@ -287,13 +258,25 @@ class FileCopyService : IFileCopyService.Stub() {
                 if (!destination.exists() && !destination.mkdirs()) {
                     throw IOException("无法创建目录: " + destination.absolutePath)
                 }
-                count += copyRecursively(child, destination)
+                count += copyRecursively(child, destination, bufferSize)
             } else if (child.isFile) {
                 val parent = destination.parentFile
                 if (parent != null && !parent.exists() && !parent.mkdirs()) {
                     throw IOException("无法创建父目录: " + parent.absolutePath)
                 }
-                child.copyTo(destination, overwrite = true)
+                val temporary = File.createTempFile(".limbus-", ".tmp", destination.parentFile)
+                try {
+                    val size = child.length()
+                    val copiedBytes = child.inputStream().use { input ->
+                        temporary.outputStream().use { output -> input.copyTo(output, bufferSize) }
+                    }
+                    if (copiedBytes != size) {
+                        throw IOException("补丁文件大小校验失败: " + child.name)
+                    }
+                    Os.rename(temporary.absolutePath, destination.absolutePath)
+                } finally {
+                    temporary.delete()
+                }
                 count++
             }
         }
@@ -302,8 +285,11 @@ class FileCopyService : IFileCopyService.Stub() {
 
     private companion object {
         private const val TAG = "LimbusAutoWatch"
-        private const val POLL_INTERVAL_MS = 150L
-        private const val STABLE_THRESHOLD = 3
+        private const val POLL_INTERVAL_MS = 300L
+        private const val STABLE_THRESHOLD = 2
+        private const val QUIET_WINDOW_MS = 850L
+        private const val WRITE_POLL_INTERVAL_MS = 150L
+        private const val AUTO_COPY_HANDOFF_MS = 2_000L
         private const val DEFAULT_TIMEOUT_MS = 60_000L
     }
 }

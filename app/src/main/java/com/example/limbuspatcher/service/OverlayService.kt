@@ -45,6 +45,9 @@ import java.io.File
 import kotlin.math.hypot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import com.example.limbuspatcher.IFileCopyService
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -124,17 +127,25 @@ class OverlayService : Service() {
     private val edgeMarginPx: Int by lazy { (EDGE_MARGIN_DP * resources.displayMetrics.density).toInt() }
 
     /** 自动监听回调（来自 shell 进程，切换到主线程处理） */
-    private val autoPatchCallback = object : IAutoPatchCallback.Stub() {
+    private var watchJob: Job? = null
+    private var watchGeneration = 0
+    private var watchService: IFileCopyService? = null
+    private val watchdog = Runnable {
+        cancelAutoWatchInternal()
+        handleAutoFailed("监听超时，请等游戏资源检查结束后点击悬浮球")
+    }
+
+    private fun autoPatchCallback(generation: Int) = object : IAutoPatchCallback.Stub() {
         override fun onWatchStateChanged(stateMessage: String?) {
-            handler.post { handleWatchState(stateMessage.orEmpty()) }
+            handler.post { if (generation == watchGeneration) handleWatchState(stateMessage.orEmpty()) }
         }
 
         override fun onAutoPatchSuccess(copiedCount: Int) {
-            handler.post { handleAutoSuccess(copiedCount) }
+            handler.post { if (generation == watchGeneration) handleAutoSuccess(copiedCount) }
         }
 
         override fun onAutoPatchFailed(errorMessage: String?) {
-            handler.post { handleAutoFailed(errorMessage.orEmpty()) }
+            handler.post { if (generation == watchGeneration) handleAutoFailed(errorMessage.orEmpty()) }
         }
     }
 
@@ -230,6 +241,7 @@ class OverlayService : Service() {
         isRunning = false
         handler.removeCallbacksAndMessages(null)
         stopBreathing()
+        clearWatchUi()
         cancelAutoWatchInternal()
         scope.cancel()
         if (viewAttached && ::windowManager.isInitialized && ::binding.isInitialized) {
@@ -251,7 +263,7 @@ class OverlayService : Service() {
     // ------------------------------------------------------------ 自动监听
 
     private fun startAutoWatch() {
-        if (watchActive || autoSucceeded) return
+        if (watchActive || autoSucceeded || busy) return
         if (!PatchPaths.hasReadyPatch(this)) {
             toast(getString(R.string.toast_patch_not_ready))
             return
@@ -259,54 +271,58 @@ class OverlayService : Service() {
         watchActive = true
         startBreathing()
         updateNotification(getString(R.string.overlay_notification_watch))
-        scope.launch {
-            val service = ShizukuManager.awaitService(3000L)
-            if (service == null) {
-                watchActive = false
-                stopBreathing()
-                toast(getString(R.string.toast_auto_unavailable))
-                return@launch
+        handler.postDelayed(watchdog, AUTO_WATCH_TIMEOUT_MS + 5_000L)
+        watchJob = scope.launch {
+            repeat(2) {
+                val service = ShizukuManager.awaitService(3000L)
+                if (service == null) {
+                    handleAutoFailed(getString(R.string.toast_auto_unavailable))
+                    return@launch
+                }
+                watchService = service
+                val callback = autoPatchCallback(++watchGeneration)
+                try {
+                    withContext(Dispatchers.IO) {
+                        service.startAutoPatchWatch(
+                            PatchPaths.readyDir(this@OverlayService).absolutePath,
+                            PatchPaths.GAME_FILES_DIR,
+                            AUTO_WATCH_TIMEOUT_MS,
+                            callback
+                        )
+                    }
+                    ShizukuManager.service.first { it != service }
+                } catch (e: RemoteException) {
+                    if (service.asBinder().isBinderAlive) {
+                        handleAutoFailed(getString(R.string.toast_auto_unavailable))
+                        return@launch
+                    }
+                }
+                watchGeneration++
             }
-            try {
-                service.startAutoPatchWatch(
-                    PatchPaths.readyDir(this@OverlayService).absolutePath,
-                    PatchPaths.GAME_FILES_DIR,
-                    AUTO_WATCH_TIMEOUT_MS,
-                    autoPatchCallback
-                )
-            } catch (e: RemoteException) {
-                watchActive = false
-                stopBreathing()
-                toast(getString(R.string.toast_auto_unavailable))
-            } catch (t: Throwable) {
-                watchActive = false
-                stopBreathing()
-                toast(getString(R.string.toast_auto_unavailable))
-            }
+            handleAutoFailed(getString(R.string.toast_auto_unavailable))
         }
     }
 
-    private fun cancelAutoWatch() {
+    private fun clearWatchUi() {
         watchActive = false
+        watchGeneration++
+        watchJob?.cancel()
+        watchJob = null
+        handler.removeCallbacks(watchdog)
         stopBreathing()
-        scope.launch(Dispatchers.IO) {
-            try {
-                ShizukuManager.service.value?.stopAutoPatchWatch()
-            } catch (t: Throwable) {
-                // 服务已断开
-            }
-        }
     }
 
     private fun cancelAutoWatchInternal() {
-        watchActive = false
-        try {
-            ShizukuManager.service.value?.stopAutoPatchWatch()
-        } catch (t: Throwable) {
-            // 服务已断开
+        val service = watchService ?: return
+        watchService = null
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                service.stopAutoPatchWatch()
+            } catch (_: RemoteException) {
+                // Binder 已断开。
+            }
         }
     }
-
     private fun handleWatchState(message: String) {
         Log.i("LimbusAutoWatch", "state: " + message)
         if (!watchActive) return
@@ -316,9 +332,9 @@ class OverlayService : Service() {
     private fun handleAutoSuccess(copiedCount: Int) {
         Log.i("LimbusAutoWatch", "overlay success: " + copiedCount)
         if (!watchActive) return
-        watchActive = false
+        clearWatchUi()
+        watchService = null
         autoSucceeded = true
-        stopBreathing()
         updateNotification(getString(R.string.overlay_notification_done))
         setBallState(BallState.SUCCESS)
         vibrateShort()
@@ -337,12 +353,13 @@ class OverlayService : Service() {
     private fun handleAutoFailed(message: String) {
         Log.w("LimbusAutoWatch", "overlay failed: " + message)
         if (!watchActive) return
-        watchActive = false
-        stopBreathing()
+        clearWatchUi()
+        watchService = null
+        updateNotification(getString(R.string.overlay_notification_text))
         setBallState(BallState.ERROR)
         toast(getString(R.string.toast_auto_failed, message))
         handler.postDelayed({
-            if (::binding.isInitialized) {
+            if (!busy && !watchActive && !autoSucceeded && ::binding.isInitialized) {
                 setBallState(BallState.NORMAL)
             }
         }, HIDE_DELAY_MS)
@@ -591,20 +608,25 @@ class OverlayService : Service() {
     private fun onBallClicked() {
         if (busy) return
         if (autoSucceeded) return
-        cancelAutoWatch()
         if (!PatchPaths.hasReadyPatch(this)) {
             toast(getString(R.string.toast_patch_not_ready))
             return
         }
         val readyDir = PatchPaths.readyDir(this)
+        val pendingWatch = watchJob
+        clearWatchUi()
+        watchService = null
+        updateNotification(getString(R.string.overlay_notification_text))
         busy = true
         setBallState(BallState.LOADING)
 
         scope.launch {
+            pendingWatch?.join()
             val outcome = withContext(Dispatchers.IO) { performOverwrite(readyDir) }
             when (outcome) {
                 is PatchOutcome.Success -> {
                     setBallState(BallState.SUCCESS)
+                    updateNotification(getString(R.string.overlay_notification_done))
                     toast(getString(R.string.toast_overwrite_success, outcome.fileCount))
                 }
 

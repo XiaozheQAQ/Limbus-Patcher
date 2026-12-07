@@ -1,6 +1,7 @@
 package com.example.limbuspatcher.data
 
 import android.content.Context
+import android.os.Environment
 import java.io.File
 
 /**
@@ -8,9 +9,9 @@ import java.io.File
  */
 object PatchPaths {
 
-    /** 边狱巴士 游戏数据目录（固定路径） */
-    const val GAME_FILES_DIR =
-        "/storage/emulated/0/Android/data/com.ProjectMoon.LimbusCompany/files"
+    val GAME_FILES_DIR: String
+        get() = File(Environment.getExternalStorageDirectory(),
+            "Android/data/com.ProjectMoon.LimbusCompany/files").absolutePath
 
     /** 远端下载临时 ZIP */
     fun downloadZip(context: Context): File = File(context.cacheDir, "download_tmp.zip")

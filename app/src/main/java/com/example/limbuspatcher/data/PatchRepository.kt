@@ -20,6 +20,10 @@ import org.json.JSONArray
 class PatchRepository(private val context: Context) {
 
     companion object {
+        private const val MAX_ZIP_ENTRIES = 20_000
+        private const val MAX_ZIP_FILE_BYTES = 32L * 1024 * 1024
+        private const val MAX_ZIP_TOTAL_BYTES = 256L * 1024 * 1024
+        private const val DISK_RESERVE_BYTES = 16L * 1024 * 1024
         /** 默认仓库：Android 专用发布仓库（不存在或 404 时自动回退到主仓库） */
         const val DEFAULT_REPO = "LocalizeLimbusCompany/LocalizeLimbusCompanyForAndroid"
 
@@ -271,7 +275,12 @@ class PatchRepository(private val context: Context) {
      */
     private fun publishFromZip(zipFile: File, language: PatchLanguage, tag: String): LocalPatchInfo {
         val extractDir = PatchPaths.extractTmp(context)
-        extractZipSafely(zipFile, extractDir)
+        try {
+            extractZipSafely(zipFile, extractDir)
+        } catch (e: Exception) {
+            extractDir.deleteRecursively()
+            throw e
+        }
 
         val effectiveSource = resolveEffectiveSource(extractDir)
         if (!containsAnyFile(effectiveSource)) {
@@ -318,6 +327,10 @@ class PatchRepository(private val context: Context) {
         val destPrefix = destRoot.path + File.separator
 
         ZipFile(zipFile).use { zip ->
+            if (zip.size() > MAX_ZIP_ENTRIES) throw IOException("压缩包条目过多")
+            val seen = HashSet<String>()
+            val buffer = ByteArray(BUFFER_SIZE)
+            var totalBytes = 0L
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
@@ -327,10 +340,12 @@ class PatchRepository(private val context: Context) {
 
                 val target = File(destRoot, entryName)
                 val canonical = target.canonicalPath
-                if (canonical != destRoot.path && !canonical.startsWith(destPrefix)) {
+                if (!canonical.startsWith(destPrefix)) {
                     throw SecurityException("检测到非法压缩包路径（Zip Slip）：" + entryName)
                 }
 
+                if (!seen.add(canonical)) throw IOException("压缩包路径重复：" + entryName)
+                if (entryName.count { it == '/' } > 32) throw IOException("压缩包目录层级过深")
                 if (entry.isDirectory) {
                     if (!target.exists() && !target.mkdirs()) {
                         throw IOException("无法创建目录：" + target.absolutePath)
@@ -342,11 +357,31 @@ class PatchRepository(private val context: Context) {
                 if (parent != null && !parent.exists() && !parent.mkdirs()) {
                     throw IOException("无法创建目录：" + parent.absolutePath)
                 }
+                val space = destRoot.usableSpace
+                if (entry.size > MAX_ZIP_FILE_BYTES || entry.size > MAX_ZIP_TOTAL_BYTES - totalBytes ||
+                    space < DISK_RESERVE_BYTES || entry.size > space - DISK_RESERVE_BYTES
+                ) throw IOException("压缩包超出解压限制或剩余空间不足：" + entryName)
+
                 val zipInput = zip.getInputStream(entry)
                     ?: throw IOException("无法读取压缩条目：" + entryName)
                 zipInput.use { input ->
                     FileOutputStream(target).use { output ->
-                        input.copyTo(output, BUFFER_SIZE)
+                        var fileBytes = 0L
+                        val crc = java.util.zip.CRC32()
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            fileBytes += read
+                            totalBytes += read
+                            if (fileBytes > entry.size || fileBytes > MAX_ZIP_FILE_BYTES ||
+                                totalBytes > MAX_ZIP_TOTAL_BYTES
+                            ) throw IOException("压缩条目超出大小限制：" + entryName)
+                            output.write(buffer, 0, read)
+                            crc.update(buffer, 0, read)
+                        }
+                        if (fileBytes != entry.size || crc.value != entry.crc) {
+                            throw IOException("压缩条目校验失败：" + entryName)
+                        }
                     }
                 }
             }

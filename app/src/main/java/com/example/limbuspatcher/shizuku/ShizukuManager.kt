@@ -8,6 +8,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
+import android.os.RemoteException
 import com.example.limbuspatcher.BuildConfig
 import com.example.limbuspatcher.IFileCopyService
 import kotlinx.coroutines.delay
@@ -72,20 +75,45 @@ object ShizukuManager {
             }
         }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var deathRecipient: Pair<IBinder, IBinder.DeathRecipient>? = null
+
+    private fun unlinkDeathRecipient() {
+        deathRecipient?.let { (binder, recipient) ->
+            runCatching { binder.unlinkToDeath(recipient, 0) }
+        }
+        deathRecipient = null
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val remote = if (binder != null) IFileCopyService.Stub.asInterface(binder) else null
-            if (remote == null) {
+            unlinkDeathRecipient()
+            if (remote == null || binder == null) {
                 bindingStarted = false
                 _service.value = null
                 _state.value = State.CONNECTING
             } else {
+                val recipient = IBinder.DeathRecipient {
+                    mainHandler.post {
+                        if (_service.value?.asBinder() == binder) reconnect()
+                    }
+                }
+                try {
+                    binder.linkToDeath(recipient, 0)
+                } catch (_: RemoteException) {
+                    mainHandler.post { reconnect() }
+                    return
+                }
+                deathRecipient = binder to recipient
                 _service.value = remote
                 _state.value = State.READY
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            if (_service.value?.asBinder()?.isBinderAlive == true) return
+            unlinkDeathRecipient()
             bindingStarted = false
             _service.value = null
             _state.value = State.CONNECTING
@@ -180,6 +208,7 @@ object ShizukuManager {
      * 强制重建 Binder 绑定（用于 Binder 意外断开后的自动重连）。
      */
     fun reconnect() {
+        unlinkDeathRecipient()
         val args = userServiceArgs
         if (bindingStarted && args != null) {
             try {
